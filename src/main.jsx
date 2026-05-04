@@ -5,12 +5,13 @@ import "./styles.css";
 
 const BINANCE_BASE = "https://api.binance.com/api/v3/klines";
 const BINANCE_LIMIT = 1000;
-const INTERVALS = [
-  { value: "1m", label: "1분봉", ms: 60_000 },
-  { value: "5m", label: "5분봉", ms: 5 * 60_000 },
-  { value: "15m", label: "15분봉", ms: 15 * 60_000 },
-  { value: "1h", label: "1시간봉", ms: 60 * 60_000 },
-];
+const INTERVAL_MS = 15 * 60_000;
+const PCT_OPTIONS = [1.0, 1.5, 2.0, 2.5, 3.0];
+
+const STRATEGY_LABELS = {
+  RANGE: "횡보장 전략",
+  TREND: "추세장 전략",
+};
 
 function formatUsd(value, digits = 2) {
   const number = Number(value);
@@ -22,14 +23,6 @@ function formatPct(value, digits = 2) {
   const number = Number(value);
   if (!Number.isFinite(number)) return "--";
   return `${number >= 0 ? "+" : ""}${number.toFixed(digits)}%`;
-}
-
-function sma(values, period) {
-  return values.map((_, index) => {
-    if (index + 1 < period) return null;
-    const slice = values.slice(index + 1 - period, index + 1);
-    return slice.reduce((sum, value) => sum + value, 0) / period;
-  });
 }
 
 function ema(values, period) {
@@ -99,8 +92,7 @@ function parseKline(row) {
   };
 }
 
-async function fetchHistoricalCandles({ interval, days }) {
-  const timeframe = INTERVALS.find((item) => item.value === interval) ?? INTERVALS[2];
+async function fetchHistoricalCandles({ days }) {
   const endTime = Date.now();
   let startTime = endTime - Number(days) * 24 * 60 * 60 * 1000;
   const candles = [];
@@ -108,7 +100,7 @@ async function fetchHistoricalCandles({ interval, days }) {
   while (startTime < endTime) {
     const url = new URL(BINANCE_BASE);
     url.searchParams.set("symbol", "BTCUSDT");
-    url.searchParams.set("interval", interval);
+    url.searchParams.set("interval", "15m");
     url.searchParams.set("limit", String(BINANCE_LIMIT));
     url.searchParams.set("startTime", String(startTime));
     url.searchParams.set("endTime", String(endTime));
@@ -117,7 +109,7 @@ async function fetchHistoricalCandles({ interval, days }) {
     const rows = await response.json();
     if (!rows.length) break;
     candles.push(...rows.map(parseKline));
-    const nextStart = Number(rows.at(-1)[0]) + timeframe.ms;
+    const nextStart = Number(rows.at(-1)[0]) + INTERVAL_MS;
     if (nextStart <= startTime) break;
     startTime = nextStart;
     if (candles.length > 22000) break;
@@ -126,84 +118,74 @@ async function fetchHistoricalCandles({ interval, days }) {
   return candles.filter((candle, index, rows) => index === 0 || candle.time !== rows[index - 1].time);
 }
 
-function buildGagokDecision({ candles, index, entryPrice }) {
+function buildIndicatorSeries(candles) {
   const closes = candles.map((candle) => candle.close);
-  const dailyCloses = candles.filter((_, itemIndex) => itemIndex % 96 === 0).map((candle) => candle.close);
-  const price = closes[index];
-  const prev = candles[index - 1] ?? candles[index];
-  const rsi14 = rsi(closes.slice(0, index + 1)).at(-1);
-  const ema20 = ema(closes.slice(0, index + 1), 20).at(-1);
-  const ema60 = ema(closes.slice(0, index + 1), 60).at(-1);
-  const band = bollinger(closes.slice(0, index + 1), 20, 2).at(-1);
-  const ma20 = sma(dailyCloses, 20).at(-1);
+  const rsi14 = rsi(closes, 14);
+  const ema20 = ema(closes, 20);
+  const ema50 = ema(closes, 50);
+  const bands = bollinger(closes, 20, 2);
+
+  return candles.map((candle, index) => ({
+    candle,
+    rsi14: rsi14[index],
+    ema20: ema20[index],
+    ema50: ema50[index],
+    band: bands[index],
+  }));
+}
+
+function buildGagokDecision({ candle, current15m, previous15m, settings, entryPrice }) {
+  const price = candle.close;
   const pnl = entryPrice ? ((price - entryPrice) / entryPrice) * 100 : null;
-  const rebound = band ? prev.close < band.lower && price >= band.lower : false;
-  const ma20Gap = ma20 ? ((price - ma20) / ma20) * 100 : null;
-  const buyReasons = [];
-  const sellReasons = [];
-  let buyScore = 0;
-  let sellScore = 0;
+  const mode = settings.strategyMode;
 
-  if (rsi14) {
-    if (rsi14 <= 38) {
-      buyScore += 3;
-      buyReasons.push(`RSI ${rsi14.toFixed(1)} 과매도`);
-    } else if (rsi14 <= 52) {
-      buyScore += 1;
-      buyReasons.push(`RSI ${rsi14.toFixed(1)} 진입 후보`);
+  if (entryPrice) {
+    if (pnl !== null && pnl >= Number(settings.takeProfitPct)) {
+      return { side: "SELL", score: 7, reason: `${STRATEGY_LABELS[mode]} 익절 ${pnl.toFixed(2)}%` };
     }
-    if (rsi14 >= 70) {
-      sellScore += 2;
-      sellReasons.push(`RSI ${rsi14.toFixed(1)} 과열`);
+    if (pnl !== null && pnl <= -Number(settings.stopLossPct)) {
+      return { side: "SELL", score: 7, reason: `${STRATEGY_LABELS[mode]} 손절 ${pnl.toFixed(2)}%` };
+    }
+    return { side: "WAIT", score: 0, reason: `${STRATEGY_LABELS[mode]} 포지션 추적 중` };
+  }
+
+  if (mode === "RANGE") {
+    const band = current15m?.band;
+    const rsi14 = current15m?.rsi14;
+    if (band && price <= band.lower && rsi14 !== null && rsi14 <= 30) {
+      return {
+        side: "BUY",
+        score: 7,
+        reason: `횡보장 매수: 볼린저 하단 터치, RSI ${rsi14.toFixed(1)}`,
+      };
     }
   }
 
-  if (band) {
-    if (price <= band.lower * 1.006) {
-      buyScore += 2;
-      buyReasons.push("볼린저 하단 근접");
-    }
-    if (rebound) {
-      buyScore += 2;
-      buyReasons.push("볼린저 하단 이탈 후 회복");
-    }
-    if (price >= band.upper * 0.996) {
-      sellScore += 2;
-      sellReasons.push("볼린저 상단 근접");
+  if (mode === "TREND") {
+    const ema20 = current15m?.ema20;
+    const ema50 = current15m?.ema50;
+    const rsi14 = current15m?.rsi14;
+    const prevRsi = previous15m?.rsi14;
+    const prevClose = previous15m?.candle?.close;
+    const trendOk = ema20 && ema50 && price > ema20 && price > ema50;
+    const ema20Touch = ema20 && candle.low <= ema20 * 1.005;
+    const rebound = ema20 && prevClose && prevClose <= ema20 * 1.006 && price > ema20;
+    const rsiRebound = rsi14 !== null && prevRsi !== null && rsi14 >= 50 && rsi14 >= prevRsi;
+
+    if (trendOk && (ema20Touch || rebound) && rsiRebound) {
+      return {
+        side: "BUY",
+        score: 7,
+        reason: `추세장 매수: EMA20 눌림목, RSI ${rsi14.toFixed(1)}`,
+      };
     }
   }
 
-  if (ema20 && ema60) {
-    if (price >= ema60 * 0.985 && ema20 >= ema60 * 0.99) {
-      buyScore += 1;
-      buyReasons.push("EMA 20/60 추세 허용");
-    } else {
-      sellScore += 1;
-      sellReasons.push("EMA 20/60 추세 약화");
-    }
-  }
-
-  if (ma20Gap !== null) {
-    if (ma20Gap <= 10) buyScore += 1;
-    else sellScore += 1;
-  }
-
-  if (pnl !== null) {
-    if (pnl >= 1.0) {
-      sellScore += 5;
-      sellReasons.push(`익절 ${pnl.toFixed(2)}%`);
-    } else if (pnl <= -0.7) {
-      sellScore += 5;
-      sellReasons.push(`손절 ${pnl.toFixed(2)}%`);
-    }
-  }
-
-  if (entryPrice && sellScore >= 4) return { side: "SELL", score: sellScore, reason: sellReasons.join(", ") };
-  if (!entryPrice && buyScore >= 4) return { side: "BUY", score: buyScore, reason: buyReasons.join(", ") };
-  return { side: "WAIT", score: Math.max(buyScore, sellScore), reason: [...buyReasons, ...sellReasons].join(", ") };
+  return { side: "WAIT", score: 0, reason: `${STRATEGY_LABELS[mode]} 조건 대기` };
 }
 
 function runBacktest(candles, settings) {
+  const indicators = buildIndicatorSeries(candles);
   const feeRate = Number(settings.feeRate) / 100;
   const slippage = Number(settings.slippage) / 100;
   let cash = Number(settings.initialCash);
@@ -217,7 +199,15 @@ function runBacktest(candles, settings) {
   candles.forEach((candle, index) => {
     if (index < 80) return;
     const price = candle.close;
-    const decision = buildGagokDecision({ candles, index, entryPrice });
+    const current15m = indicators[index];
+    const previous15m = indicators[index - 1] ?? null;
+    const decision = buildGagokDecision({
+      candle,
+      current15m,
+      previous15m,
+      settings,
+      entryPrice,
+    });
 
     if (decision.side === "BUY" && cash > 0) {
       const spend = cash * (Number(settings.positionPct) / 100);
@@ -357,16 +347,41 @@ function StatCard({ icon: Icon, title, value, caption, tone = "" }) {
   );
 }
 
+function ButtonGroup({ label, value, options, onChange, format = (item) => item.label }) {
+  return (
+    <div className="button-group-wrap">
+      <span className="button-group-label">{label}</span>
+      <div className="button-group">
+        {options.map((option) => {
+          const optionValue = option.value ?? option;
+          return (
+            <button
+              key={optionValue}
+              type="button"
+              className={value === optionValue ? "choice-button active" : "choice-button"}
+              onClick={() => onChange(optionValue)}
+            >
+              {format(option)}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const [settings, setSettings] = useState({
-    interval: "15m",
+    strategyMode: "RANGE",
+    takeProfitPct: 1.5,
+    stopLossPct: 1.5,
     days: 90,
     initialCash: 50000,
     feeRate: 0.04,
     slippage: 0.02,
     positionPct: 95,
   });
-  const [status, setStatus] = useState("조건을 입력하고 백테스트를 실행하세요.");
+  const [status, setStatus] = useState("조건을 선택하고 백테스트를 실행하세요.");
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const recentTrades = useMemo(() => (result?.trades ?? []).slice(-18).reverse(), [result]);
@@ -377,10 +392,10 @@ function App() {
 
   async function handleRun() {
     setLoading(true);
-    setStatus("Binance BTCUSDT 과거 캔들을 가져오는 중...");
+    setStatus("Binance BTCUSDT 15분봉 캔들을 가져오는 중...");
     try {
-      const candles = await fetchHistoricalCandles({ interval: settings.interval, days: settings.days });
-      setStatus(`${candles.length.toLocaleString("ko-KR")}개 캔들로 가곡대광v1.0 전략 계산 중...`);
+      const candles = await fetchHistoricalCandles({ days: settings.days });
+      setStatus(`${candles.length.toLocaleString("ko-KR")}개 15분봉으로 ${STRATEGY_LABELS[settings.strategyMode]} 계산 중...`);
       const output = runBacktest(candles, settings);
       setResult(output);
       setStatus(`완료: ${candles.length.toLocaleString("ko-KR")}개 캔들 · ${output.trades.length.toLocaleString("ko-KR")}개 체결`);
@@ -397,7 +412,7 @@ function App() {
         <div>
           <div className="eyebrow">BTC Backtest Lab</div>
           <h1>가곡대광v1.0 백테스트</h1>
-          <p>Binance BTCUSDT 과거 캔들로 15분봉 평균회귀 전략을 빠르게 검증합니다.</p>
+          <p>15분봉 횡보장 전략과 추세장 전략을 분리해서 익절/손절 조합별 수익률을 비교합니다.</p>
         </div>
         <button className="run-button" onClick={handleRun} disabled={loading}>
           <Play size={18} />
@@ -408,14 +423,33 @@ function App() {
       <section className="workspace">
         <aside className="panel controls">
           <h2>입력값</h2>
-          <label>
-            봉 기준
-            <select value={settings.interval} onChange={(event) => updateSetting("interval", event.target.value)}>
-              {INTERVALS.map((item) => (
-                <option key={item.value} value={item.value}>{item.label}</option>
-              ))}
-            </select>
-          </label>
+          <ButtonGroup
+            label="전략 구분"
+            value={settings.strategyMode}
+            options={[
+              { value: "RANGE", label: "횡보장" },
+              { value: "TREND", label: "추세장" },
+            ]}
+            onChange={(value) => updateSetting("strategyMode", value)}
+          />
+          <ButtonGroup
+            label="익절 기준"
+            value={settings.takeProfitPct}
+            options={PCT_OPTIONS}
+            onChange={(value) => updateSetting("takeProfitPct", value)}
+            format={(value) => `${value.toFixed(1)}%`}
+          />
+          <ButtonGroup
+            label="손절 기준"
+            value={settings.stopLossPct}
+            options={PCT_OPTIONS}
+            onChange={(value) => updateSetting("stopLossPct", value)}
+            format={(value) => `${value.toFixed(1)}%`}
+          />
+          <div className="strategy-note">
+            <strong>봉 기준</strong>
+            <span>BTCUSDT 15분봉 고정 · 횡보장/추세장 판단은 사용자가 직접 선택</span>
+          </div>
           <label>
             기간
             <select value={settings.days} onChange={(event) => updateSetting("days", Number(event.target.value))}>
@@ -431,20 +465,20 @@ function App() {
             <input type="number" value={settings.initialCash} onChange={(event) => updateSetting("initialCash", Number(event.target.value))} />
           </label>
           <label>
-            진입 비중 %
+            1회 진입 비중(%)
             <input type="number" value={settings.positionPct} onChange={(event) => updateSetting("positionPct", Number(event.target.value))} />
           </label>
           <label>
-            수수료 %
+            1회 거래 수수료(%)
             <input type="number" step="0.01" value={settings.feeRate} onChange={(event) => updateSetting("feeRate", Number(event.target.value))} />
           </label>
           <label>
-            슬리피지 %
+            체결 슬리피지(%)
             <input type="number" step="0.01" value={settings.slippage} onChange={(event) => updateSetting("slippage", Number(event.target.value))} />
           </label>
           <div className="strategy-note">
-            <strong>전략</strong>
-            <span>RSI(14), Bollinger(20,2), EMA 20/60, 익절 +1.0%, 손절 -0.7%, 전량 청산</span>
+            <strong>전략 로직</strong>
+            <span>횡보장: 볼린저 하단 + RSI 30 이하 · 추세장: EMA20/50 위 + EMA20 눌림목 + RSI 반등</span>
           </div>
         </aside>
 
@@ -452,37 +486,41 @@ function App() {
           <div className="panel chart-panel">
             <div className="panel-head">
               <div>
-                <h2>BTCUSDT 과거 차트</h2>
+                <h2>BTCUSDT 15분봉 백테스트</h2>
                 <p>{status}</p>
               </div>
-              <div className="source-pill">Binance API</div>
+              <span className="source-pill">Binance spot klines</span>
             </div>
             <BacktestChart result={result} />
           </div>
 
           <div className="stats-grid">
-            <StatCard icon={Wallet} title="최종 평가금" value={`$${formatUsd(result?.finalEquity)}`} caption={`초기 $${formatUsd(settings.initialCash)}`} />
-            <StatCard icon={Gauge} title="총 수익률" value={formatPct(result?.totalReturn)} caption="수수료·슬리피지 반영" tone={Number(result?.totalReturn ?? 0) >= 0 ? "good" : "bad"} />
-            <StatCard icon={ShieldAlert} title="최대 낙폭" value={formatPct(result?.maxDrawdown)} caption="MDD" tone="bad" />
+            <StatCard icon={Wallet} title="최종 평가금" value={`$${formatUsd(result?.finalEquity)}`} caption={`초기 $${formatUsd(settings.initialCash, 0)}`} />
+            <StatCard icon={Gauge} title="총 수익률" value={formatPct(result?.totalReturn)} caption={`${STRATEGY_LABELS[settings.strategyMode]} 결과`} tone={(result?.totalReturn ?? 0) >= 0 ? "good" : "bad"} />
+            <StatCard icon={ShieldAlert} title="최대 낙폭" value={formatPct(result?.maxDrawdown)} caption="평가금 곡선 기준" tone="bad" />
             <StatCard icon={Activity} title="승률" value={result?.winRate === null || result?.winRate === undefined ? "--" : `${result.winRate.toFixed(1)}%`} caption={`승 ${result?.wins ?? 0} / 패 ${result?.losses ?? 0}`} />
             <StatCard icon={BarChart3} title="체결 횟수" value={String(result?.trades.length ?? "--")} caption={`청산 ${result?.sellCount ?? 0}회`} />
             <StatCard icon={CalendarClock} title="총 수수료" value={`$${formatUsd(result?.totalFees)}`} caption="가정값 기준" />
+            <StatCard icon={Activity} title="익절 / 손절" value={`${settings.takeProfitPct.toFixed(1)} / ${settings.stopLossPct.toFixed(1)}%`} caption="선택한 기준" />
           </div>
 
           <div className="panel trades-panel">
             <div className="panel-head">
               <div>
-                <h2>체결 내역</h2>
-                <p>최근 체결 18건</p>
+                <h2>최근 체결</h2>
+                <p>진입과 청산 사유를 함께 확인합니다.</p>
               </div>
             </div>
             <div className="trade-list">
               {recentTrades.length ? recentTrades.map((trade) => (
                 <div className="trade-row" key={`${trade.side}-${trade.time}-${trade.price}`}>
                   <span className={trade.side === "BUY" ? "buy" : "sell"}>{trade.side}</span>
-                  <span>{new Date(trade.time * 1000).toLocaleString()}</span>
+                  <span>{new Date(trade.time * 1000).toLocaleString("ko-KR", { hour12: false })}</span>
                   <span>${formatUsd(trade.price)}</span>
-                  <span>{trade.pnlPct === null || trade.pnlPct === undefined ? "--" : formatPct(trade.pnlPct)}</span>
+                  <span className={(trade.pnl ?? 0) >= 0 ? "good" : "bad"}>
+                    {trade.pnlPct === null ? "--" : formatPct(trade.pnlPct)}
+                  </span>
+                  <span>{trade.reason}</span>
                 </div>
               )) : <div className="empty-list">아직 체결 내역이 없습니다.</div>}
             </div>
